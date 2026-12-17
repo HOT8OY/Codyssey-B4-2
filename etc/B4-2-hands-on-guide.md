@@ -165,13 +165,16 @@ chown -R agentuser:agentuser /home/agentuser/agent
 **명령어 및 옵션 상세 설명**:
 - `mkdir -p <경로>`: 디렉터리를 생성합니다.
   - `-p` (`--parents`): 중간 경로(`/home/agentuser/agent`)가 아직 없어도 에러 내지 않고 상위 폴더까지 한꺼번에 만들어 주며, 이미 폴더가 있어도 오류를 내지 않습니다.
+  - **실수로 잘못 만든 디렉터리 삭제**: 안에 하위 폴더나 파일이 들어 있으면 `rm`이나 `rm -d`로는 지워지지 않습니다(`Directory not empty`). 이럴 때는 재귀 삭제 옵션 `-r`을 붙여 `rm -r <잘못_만든_경로>`로 삭제합니다. (경로 맨 앞에 `/`를 잘못 붙이면 루트 `/` 아래에 생성되니 주의하세요.)
 - `cp <원본> <대상>`: 파일(Copy)을 복사합니다.
   - `/workspace`는 macOS 프로젝트 폴더와 공유되어 있으므로, `/home/agentuser/agent/`로 복사해 두어야 컨테이너 안에서 권한(`chown`, `chmod`)을 자유롭게 다루기 편합니다.
 - `echo "문자열" > <파일>`: 문자열을 화면 대신 파일로 출력(리다이렉션 `>`)합니다. 파일이 없으면 새로 만들고, 있으면 덮어씁니다. (`>>`는 파일 끝에 이어쓰기)
-- `chmod +x <파일>`: 파일 모드(권한)를 변경합니다.
-  - `+x`: 소유자·그룹·기타 사용자에게 **실행(eXecute)** 권한을 추가합니다. 실행 권한이 없으면 `./agent-leak-app-x86` 실행 시 `Permission denied`가 발생합니다.
+- `chmod +x <파일>`: 파일 모드(권한)를 변경합니다. `chmod`는 **기호 방식**과 **숫자(8진수) 방식** 두 가지를 모두 지원합니다.
+  - **기호 방식 (`+x`, `-w` 등)**: 기존 `r`/`w` 권한은 유지한 채 필요한 권한만 추가(`+`)·제거(`-`)합니다. `+x`는 소유자(`u`)·그룹(`g`)·기타(`o`)에게 **실행(eXecute)** 권한을 추가하며, 실행 권한이 없으면 `./agent-leak-app-x86` 실행 시 `Permission denied`가 발생합니다.
+  - **숫자 방식 (`755`, `660`, `600` 등)**: 읽기(`r`=4), 쓰기(`w`=2), 실행(`x`=1) 값을 더해 소유자·그룹·기타 3자리로 전체 권한을 한 번에 덮어씁니다. (예: `755`=`rwxr-xr-x` 실행 파일, `644`=`rw-r--r--` 일반 파일, `660`=`rw-rw----` 로그 파일, `600`=`rw-------` 비밀 키 파일)
 - `chown -R agentuser:agentuser <경로>`: 파일·디렉터리의 **소유자(Owner)와 그룹(Group)**을 변경합니다.
   - `-R` (`--recursive`): 지정한 폴더뿐만 아니라 그 안의 **모든 하위 폴더와 파일까지 재귀적으로** 한 번에 바꿉니다. (`root`가 복사한 파일은 원래 `root` 소유라서, `chown`을 안 하면 `agentuser`가 로그를 쓰거나 수정할 때 권한 오류가 납니다.)
+  - **주의 (일회성 적용)**: `chown -R`은 **실행 시점에 이미 존재하는 항목에만** 적용됩니다. 이후 새로 생성되는 파일은 **그 파일을 만든 계정 소유**가 되므로, `su - agentuser`로 전환한 뒤에 작업하면 자동으로 `agentuser` 소유가 됩니다. 반대로 `root` 상태에서 해당 폴더에 파일을 추가했다면 `chown`을 다시 해줘야 합니다.
 
 ### 2.3 일반 사용자로 전환 및 사전 조건 검증
 
@@ -307,6 +310,8 @@ EOF
 
 **작성 시 주의사항**:
 - `=` 양옆에 **절대 공백을 넣지 마세요.** (`MEMORY_LIMIT = 256` ❌ → `MEMORY_LIMIT=256` ✅)
+- 변수 참조 중괄호 오타를 주의하세요. (`${{AGENT_HOME}` ❌ → `${AGENT_HOME}` ✅ / 중괄호가 겹치면 `source` 시 `bad substitution` 오류가 발생합니다. 오류가 나면 수정 후 다시 `source`하고 `set +a`로 닫아 주세요.)
+- **`nano`로 `.env` 파일을 수정·저장할 때 줄바꿈 포맷 주의**: `Ctrl + O`(저장)를 눌렀을 때 하단 파일명 앞에 **`[Mac Format]`(`\r`)이나 `[DOS Format]`(`\r\n`) 표시가 없는지** 확인하고 `Enter`를 누르세요. (실수로 `M-M`이 눌려 Mac 포맷으로 저장되면 bash가 줄바꿈을 인식하지 못해 앱 부팅 시 `[2/6] Verifying Environment Variables [FAIL]` 및 출력 깨짐이 발생합니다. `Esc` 후 `M`으로 해제하거나 `cat -A 파일명`으로 줄 끝에 `^M` 대신 `$`만 있는지 확인하세요.)
 - `.env` 파일에는 `export`를 쓰지 않기 때문에 다른 도구(Docker Compose, Python `python-dotenv` 등)에서도 재사용할 수 있습니다.
 
 #### B-2. `.env` 파일을 현재 터미널 환경변수로 불러오기
@@ -340,9 +345,16 @@ Before & After 실험을 깔끔하게 하려면 아래처럼 설정 파일을 �
 # 예: OOM Before(128MB) vs After(512MB) 파일 따로 만들기
 cp ~/agent/.env ~/agent/.env.oom_before
 cp ~/agent/.env ~/agent/.env.oom_after
+
+# 방법 1: sed로 MEMORY_LIMIT 숫자만 바로 치환 (가장 빠름)
+sed -i 's/^MEMORY_LIMIT=.*/MEMORY_LIMIT=128/' ~/agent/.env.oom_before
+sed -i 's/^MEMORY_LIMIT=.*/MEMORY_LIMIT=512/' ~/agent/.env.oom_after
+
+# 잘 바뀌었는지 확인
+grep MEMORY_LIMIT ~/agent/.env.oom_before ~/agent/.env.oom_after
 ```
 
-`nano ~/agent/.env.oom_before` 등으로 열어서 `MEMORY_LIMIT=128`만 바꿔 둔 뒤, 실행 전에 `set -a; source ~/agent/.env.oom_before; set +a`만 입력하면 됩니다.
+직접 눈으로 보며 수정하고 싶다면 `nano ~/agent/.env.oom_before`로 열어 숫자만 바꾼 뒤 `Ctrl + O` → (하단에 `[Mac Format]` 표시가 없는지 확인 후) `Enter` → `Ctrl + X`로 저장하면 됩니다. 실행 전에는 `set -a; source ~/agent/.env.oom_before; set +a`로 불러오면 됩니다.
 
 > **보안 팁**: 실제 프로젝트에서는 `.env` 파일에 API 키·비밀번호가 들어가므로 `.gitignore`에 `.env*`를 추가해 Git에 올라가지 않게 관리하는 것이 원칙입니다.
 
@@ -401,7 +413,9 @@ echo ""
 echo "[HEALTH CHECK]"
 
 # 1. Health Check - 프로세스 실행 확인 (실패 시 exit 1)
-APP_PID=$(pgrep -f "${APP_NAME}" | head -n 1)
+# 주의: agent-leak-app-x86은 부모 로더(약 2MB)가 실제 자식 워커 프로세스를 띄우는 구조이므로
+# head -n 1(부모) 대신 tail -n 1(실제 자식 워커)을 선택해야 RSS/CPU/스레드 변화가 정확히 측정됩니다.
+APP_PID=$(pgrep -f "${APP_NAME}" | tail -n 1)
 if [ -z "${APP_PID}" ]; then
     echo "Checking process '${APP_NAME}'... [FAIL] (Process not running)"
     exit 1
@@ -559,7 +573,7 @@ chmod +x ~/agent/monitor.sh
 **스크립트 안의 핵심 명령어 & 옵션 해설**:
 - `${VAR:-기본값}`: 쉘 매개변수 확장 문법입니다. `VAR`가 비어 있거나 선언되지 않았을 때만 오른쪽 `기본값`을 사용합니다.
 - `pgrep -f "${APP_NAME}"`: 실행 중인 프로세스의 **전체 실행 명령줄(`-f`)**에서 문자열과 일치하는 PID 목록을 찾습니다.
-  - `| head -n 1`: 여러 줄이 나와도 첫 번째(`-n 1`) PID 1개만 가져옵니다.
+  - `| tail -n 1`: 목록의 **마지막(`-n 1`) PID 1개**를 가져옵니다. `agent-leak-app-x86`은 실행 시 가벼운 부모 로더(RSS 약 `2.0 MB`, 스레드 1개)가 실제 워크로드를 수행하는 자식 워커 프로세스를 띄우는 구조(PyInstaller 바이너리)입니다. `head -n 1`을 쓰면 부모 로더만 잡혀 `Process RSS`가 계속 `2.0 MB`로 고정되므로, 반드시 `tail -n 1`로 실제 자식 워커 PID를 잡아야 합니다.
 - `ss -tuln`: TCP(`-t`), UDP(`-u`), 대기 중(`-l`), 숫자 포트(`-n`) 목록을 출력합니다.
 - `ps -p "${APP_PID}" -o %cpu=,%mem=,rss=,nlwp=`:
   - `-p <PID>`: 특정 PID 프로세스 정보만 조회
@@ -570,18 +584,22 @@ chmod +x ~/agent/monitor.sh
 - `stat -c%s "${LOG_FILE}"`: 파일의 크기(바이트, `%s`)를 custom 포맷(`-c`)으로 조회합니다.
 - `awk '...'`: 줄 단위로 텍스트를 공백 기준 열(`$1`, `$2`, ...)로 쪼개 계산·필터링·통계를 내는 리눅스 대표 텍스트 처리 언어입니다.
 
-### 4.3 `monitor.sh` 연속 실행 방법 2가지
+### 4.3 `monitor.sh` 연속 실행 방법 3가지
 
 ```bash
 # 방법 1: 3초마다 화면을 지우고 최신 결과만 보기 (Ctrl+C로 종료)
 watch -n 3 ~/agent/monitor.sh
 
-# 방법 2: 3초마다 계속 로그를 찍으며 터미널 스크롤로 누적 확인하기 (Ctrl+C로 종료)
+# 방법 2: 앱이 꺼져도 계속 감시하며 누적 출력하기 (Ctrl+C로 직접 종료)
 while true; do ~/agent/monitor.sh; sleep 3; done
+
+# 방법 3: 앱이 살아있는 동안만 반복하고, 앱이 죽으면 자동 종료하기 (실습 5단계 추천)
+while ~/agent/monitor.sh; do sleep 3; done
 ```
 
 - `watch -n 3 <명령>`: 지정한 명령을 `-n 3`(3초 간격)마다 반복 실행해 전체 화면을 갱신해 보여줍니다.
-- `while true; do ...; sleep 3; done`: 무한 반복문으로 3초 쉬고(`sleep 3`) 스크립트를 다시 실행합니다.
+- `while true; do ...; sleep 3; done`: 조건이 항상 참(`true`)인 무한 반복문입니다. 앱이 죽어 `monitor.sh`가 `[FAIL]`(`exit 1`)을 반환해도 **멈추지 않고 계속 반복**되므로 `Ctrl+C`로 직접 중단해야 합니다.
+- `while ~/agent/monitor.sh; do sleep 3; done`: `true` 없이 `monitor.sh` 자체를 조건 자리에 넣는 방식입니다. `monitor.sh`가 성공(종료 코드 `0`)일 때만 `sleep 3` 후 반복하고, 앱이 죽어 `exit 1`을 반환하면 **반복문이 자동으로 종료**됩니다. (단, 앱을 먼저 실행해 둔 상태에서 켜야 첫 체크에서 바로 끝나지 않습니다.)
 
 ---
 
@@ -650,12 +668,12 @@ set -a; source ~/agent/.env.oom_before; set +a
 while ~/agent/monitor.sh; do sleep 3; done
 ```
 
-- `while ~/agent/monitor.sh; do sleep 3; done`: `monitor.sh`가 성공(종료 코드 0)하는 동안만 3초마다 반복하다가, 앱이 죽어서 `monitor.sh`가 `exit 1`을 반환하면 반복문이 자동으로 멈춥니다!
+- `while ~/agent/monitor.sh; do sleep 3; done`: `monitor.sh`가 성공(종료 코드 0)하는 동안만 3초마다 반복하다가, 앱이 죽어서 `monitor.sh`가 `exit 1`을 반환하면 반복문이 자동으로 멈춥니다! (`while true; do ...`로 입력하면 실패해도 멈추지 않으니 `true`를 빼고 입력해야 합니다.)
 
 또는 `ps`로 PID, 실제 물리 메모리(`rss` KB), 경과 시간(`etime`)만 간단히 볼 수도 있습니다:
 
 ```bash
-PID=$(pgrep -f agent-leak-app-x86 | head -n 1)
+PID=$(pgrep -f agent-leak-app-x86 | tail -n 1)
 ps -p "$PID" -o pid,ppid,%cpu,%mem,rss,vsz,etime,stat,comm
 ```
 
@@ -720,7 +738,7 @@ set -a; source ~/agent/.env.cpu_before; set +a
 
 ```bash
 # 실시간 top 화면으로 특정 PID만 집중 감시
-PID=$(pgrep -f agent-leak-app-x86 | head -n 1)
+PID=$(pgrep -f agent-leak-app-x86 | tail -n 1)
 top -p "$PID"
 ```
 
@@ -800,7 +818,7 @@ set -a; source ~/agent/.env.deadlock_before; set +a
 ps -ef | grep agent-leak-app | grep -v grep
 
 # 2) 프로세스 내부의 개별 스레드(LWP) 상태와 대기 커널 함수(wchan) 확인
-PID=$(pgrep -f agent-leak-app-x86 | head -n 1)
+PID=$(pgrep -f agent-leak-app-x86 | tail -n 1)
 ps -L -p "$PID" -o pid,lwp,nlwp,%cpu,%mem,stat,wchan:24,comm
 
 # 3) 스레드별 CPU/메모리 변화가 0%로 정체되어 있는지 실시간 확인 (q로 종료)
@@ -859,7 +877,7 @@ set -a; source ~/agent/.env.deadlock_after; set +a
 ./agent-leak-app-x86 2>&1 | tee "$AGENT_LOG_DIR/app_deadlock_after.log"
 ```
 
-- 터미널 2에서 `ps -L -p "$(pgrep -f agent-leak-app-x86 | head -n 1)"`로 스레드 수 변화와 로그가 멈추지 않고 계속 진행되는지 확인해 Before(`true` → Hang) vs After(`false` → 정상 진행)를 비교 기록합니다. (확인 후 `Ctrl+C`로 종료)
+- 터미널 2에서 `ps -L -p "$(pgrep -f agent-leak-app-x86 | tail -n 1)"`로 스레드 수 변화와 로그가 멈추지 않고 계속 진행되는지 확인해 Before(`true` → Hang) vs After(`false` → 정상 진행)를 비교 기록합니다. (확인 후 `Ctrl+C`로 종료)
 
 ---
 
@@ -892,18 +910,19 @@ grep -E "Thread|Worker|Calculating|Started|Resumed" "$AGENT_LOG_DIR/app_deadlock
 | **패키지 · 계정 · 권한** | `apt-get update && apt-get install -y <패키지>` | 패키지 목록 갱신 후 자동 확인(`-y`) 설치 |
 | | `useradd -m -s /bin/bash <계정>` | `-m`: 홈 디렉터리 생성, `-s`: 기본 쉘 지정 |
 | | `su - <계정>` | `-`: 로그인 쉘로 환경변수까지 포함해 계정 전환 |
-| | `mkdir -p <경로>` | `-p`: 중간 상위 폴더까지 한 번에 생성 |
-| | `chmod +x <파일>` | `+x`: 실행 권한 부여 |
-| | `chown -R <계정>:<그룹> <경로>` | `-R`: 하위 폴더/파일 전체 소유권 변경 |
+| | `mkdir -p <경로>` / `rm -r <경로>` | `-p`: 중간 상위 폴더까지 생성 / `-r`: 비어 있지 않은 디렉터리 재귀 삭제 |
+| | `chmod +x <파일>` / `chmod 660 <파일>` | 기호(`+x`: 실행 추가) 또는 숫자(`r`=4, `w`=2, `x`=1) 방식으로 권한 변경 |
+| | `chown -R <계정>:<그룹> <경로>` | `-R`: 현재 존재하는 하위 폴더/파일 소유권 일괄 변경 (새 파일은 생성자 소유) |
 | **환경변수** | `export KEY=VALUE` | 자식 프로세스까지 변수 전달 |
 | | `source <파일>` | 현재 쉘에서 변수 스크립트 적용 (서브쉘 방지) |
 | | `set -a; source .env; set +a` | `-a`: 자동 export 켜기, `+a`: 끄기 |
 | | `env \| grep -E "..."` | `-E`: 확장 정규표현식으로 환경변수 필터링 |
 | **실행 · 로그 · 텍스트** | `<명령> 2>&1 \| tee <파일>` | `2>&1`: 에러도 출력에 합침, `tee`: 화면+파일 동시 기록 (`-a`: 이어쓰기) |
+| | `cat -A <파일>` | 숨겨진 제어 문자·줄바꿈 확인 (`^M`은 `\r` 오류, `$`만 보이면 정상 LF) |
 | | `grep -nE "A\|B" <파일>` | `-n`: 줄 번호 표시, `-E`: OR 조건 등 확장 정규식, `-v`: 제외 |
 | | `tail -n 30 <파일>` / `tail -f <파일>` | `-n`: 끝 30줄 출력, `-f`: 실시간 로그 추적 |
 | | `sed -i 's/이전/이후/' <파일>` | `-i`: 파일 내용 바로 치환 |
-| **관제 · 진단 · 종료** | `pgrep -f <이름>` | `-f`: 전체 명령줄에서 프로세스 PID 검색 |
+| **관제 · 진단 · 종료** | `pgrep -f <이름> \| tail -n 1` | `-f`: 전체 명령줄로 검색, `tail -n 1`: 부모 로더 제외 실제 자식 워커 PID 선택 |
 | | `ps -ef` | 전체 프로세스 목록 (`PID`, `PPID`, `CMD`) |
 | | `ps -L -p <PID> -o pid,lwp,%cpu,%mem,rss,stat,wchan:24,comm` | `-L`: 스레드 단위 조회, `-o`: 출력 컬럼 지정 (`rss`는 KB) |
 | | `top -p <PID>` / `top -H -p <PID>` / `top -b -n 5 -d 2` | `-H`: 스레드 보기, `-b`: 텍스트 배치 출력, `-n`: 횟수, `-d`: 간격(초) |
