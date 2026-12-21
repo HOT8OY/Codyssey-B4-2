@@ -380,7 +380,7 @@ grep MEMORY_LIMIT ~/agent/.env.oom_before ~/agent/.env.oom_after
 3. **시스템 전체 자원만 측정하고 프로세스별 CPU/메모리(`RSS`)를 안 찍는 문제 (54~75행)**
    - 원본: `/proc/stat`과 `free`로 **컨테이너(OS) 전체의 CPU·메모리 %**만 계산합니다.
    - 문제: OrbStack 리눅스 VM의 전체 RAM이 수 GB 이상으로 크면, `agent-leak-app-x86`이 128MB~256MB 메모리를 누수하더라도 시스템 전체 `MEM Usage`는 `1.2% → 2.5%` 정도로 미미하게 변해 상승 패턴을 직관적으로 보기 어렵습니다. 미션에서는 **해당 프로세스의 물리 메모리(RSS, MB)와 프로세스 CPU(%)**가 핵심 증거입니다.
-   - 수정: `ps -p "${APP_PID}" -o %cpu=,%mem=,rss=` 명령으로 대상 프로세스만의 `%CPU`, `%MEM`, 실제 물리 메모리(`RSS` KB → MB 변환)를 함께 수집하고 로그에 남깁니다.
+   - 수정: `0.5초` 간격의 `/proc/${APP_PID}/stat` 차분(`utime + stime`)으로 **순간 프로세스 CPU(%)**를 `top`과 동일 기준(1코어=100%)으로 계산하고(`ps -o %cpu=`는 프로세스 시작 이후 누적 평균이라 순간 스파이크가 희석됨), `ps -p "${APP_PID}" -o %mem=,rss=,nlwp=` 명령으로 대상 프로세스만의 `%MEM`, 실제 물리 메모리(`RSS` KB → MB 변환), 스레드 수(`NLWP`)를 함께 수집하고 로그에 남깁니다.
 
 4. **1회 실행 vs 주기적 연속 관제**
    - 원본 `monitor.sh`는 실행하면 **1번만 측정하고 즉시 끝납니다.** 메모리 상승 곡선이나 CPU 스파이크를 관측하려면 `while` 반복문 또는 `watch` 명령으로 2~5초마다 반복 실행해야 데이터가 쌓입니다.
@@ -447,10 +447,35 @@ if [ "${FW_STATUS}" != "active" ]; then
     echo "[WARNING] Firewall (UFW/firewalld) is ${FW_STATUS}!"
 fi
 
-# 4. 시스템 전체 자원 수집 (CPU, MEM, DISK)
+# 프로세스 CPU 누적 틱(utime + stime) 조회 헬퍼
+# comm 필드에 공백이나 괄호가 포함될 수 있으므로 마지막 ')' 이후부터 필드 계산 ($12=utime, $13=stime)
+get_proc_cpu_ticks() {
+    local pid="$1"
+    if [ ! -r "/proc/${pid}/stat" ]; then
+        return 1
+    fi
+    awk '{ sub(/^.*\) /, ""); print $12 + $13 }' "/proc/${pid}/stat" 2>/dev/null
+}
+
+# 4. 시스템 전체 및 대상 프로세스 순간 CPU 자원 수집 (0.5초 차분, top과 동일한 1코어=100% 기준)
+NUM_CPUS=$(grep -c '^cpu[0-9]' /proc/stat 2>/dev/null || echo 1)
+[ "${NUM_CPUS}" -lt 1 ] 2>/dev/null && NUM_CPUS=1
+
+PROC_TICKS1=$(get_proc_cpu_ticks "${APP_PID}")
+if [ -z "${PROC_TICKS1}" ]; then
+    echo "[FAIL] Target process ${APP_PID} exited during measurement."
+    exit 1
+fi
+
 read -r _ u1 n1 s1 i1 w1 irq1 sirq1 st1 _ < /proc/stat
 sleep 0.5
 read -r _ u2 n2 s2 i2 w2 irq2 sirq2 st2 _ < /proc/stat
+
+PROC_TICKS2=$(get_proc_cpu_ticks "${APP_PID}")
+if [ -z "${PROC_TICKS2}" ]; then
+    echo "[FAIL] Target process ${APP_PID} exited during measurement."
+    exit 1
+fi
 
 TOTAL1=$((u1 + n1 + s1 + i1 + w1 + irq1 + sirq1 + st1))
 TOTAL2=$((u2 + n2 + s2 + i2 + w2 + irq2 + sirq2 + st2))
@@ -459,6 +484,7 @@ IDLE2=$((i2 + w2))
 
 DIFF_TOTAL=$((TOTAL2 - TOTAL1))
 DIFF_IDLE=$((IDLE2 - IDLE1))
+DIFF_PROC=$((PROC_TICKS2 - PROC_TICKS1))
 
 if [ "${DIFF_TOTAL}" -gt 0 ]; then
     SYS_CPU=$(awk -v dt="${DIFF_TOTAL}" -v di="${DIFF_IDLE}" 'BEGIN { printf "%.1f", ((dt - di) / dt) * 100 }')
@@ -466,20 +492,25 @@ else
     SYS_CPU="0.0"
 fi
 
+if [ "${DIFF_TOTAL}" -gt 0 ] && [ "${DIFF_PROC}" -ge 0 ]; then
+    PROC_CPU=$(awk -v dp="${DIFF_PROC}" -v dt="${DIFF_TOTAL}" -v nc="${NUM_CPUS}" 'BEGIN { printf "%.1f", (dp * nc / dt) * 100 }')
+else
+    PROC_CPU="0.0"
+fi
+
 SYS_MEM=$(free | awk '/^Mem:/ { printf "%.1f", ($3 / $2) * 100 }')
 DISK_USED=$(df -P / | awk 'NR==2 { gsub(/%/, "", $5); print $5 }')
 
-# 5. 대상 프로세스(agent-leak-app) 전용 CPU, MEM, 물리메모리(RSS MB), 스레드 수(NLWP) 수집
-PROC_STATS=$(ps -p "${APP_PID}" -o %cpu=,%mem=,rss=,nlwp= 2>/dev/null)
+# 5. 대상 프로세스(agent-leak-app) 전용 MEM, 물리메모리(RSS MB), 스레드 수(NLWP) 수집
+PROC_STATS=$(ps -p "${APP_PID}" -o %mem=,rss=,nlwp= 2>/dev/null)
 if [ -z "${PROC_STATS}" ]; then
     echo "[FAIL] Target process ${APP_PID} exited during measurement."
     exit 1
 fi
 
-PROC_CPU=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $1 }')
-PROC_MEM=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $2 }')
-PROC_RSS_MB=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $3 / 1024 }')
-PROC_THREADS=$(echo "${PROC_STATS}" | awk '{ print $4 }')
+PROC_MEM=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $1 }')
+PROC_RSS_MB=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $2 / 1024 }')
+PROC_THREADS=$(echo "${PROC_STATS}" | awk '{ print $3 }')
 
 echo ""
 echo "[RESOURCE MONITORING]"
@@ -575,9 +606,11 @@ chmod +x ~/agent/monitor.sh
 - `pgrep -f "${APP_NAME}"`: 실행 중인 프로세스의 **전체 실행 명령줄(`-f`)**에서 문자열과 일치하는 PID 목록을 찾습니다.
   - `| tail -n 1`: 목록의 **마지막(`-n 1`) PID 1개**를 가져옵니다. `agent-leak-app-x86`은 실행 시 가벼운 부모 로더(RSS 약 `2.0 MB`, 스레드 1개)가 실제 워크로드를 수행하는 자식 워커 프로세스를 띄우는 구조(PyInstaller 바이너리)입니다. `head -n 1`을 쓰면 부모 로더만 잡혀 `Process RSS`가 계속 `2.0 MB`로 고정되므로, 반드시 `tail -n 1`로 실제 자식 워커 PID를 잡아야 합니다.
 - `ss -tuln`: TCP(`-t`), UDP(`-u`), 대기 중(`-l`), 숫자 포트(`-n`) 목록을 출력합니다.
-- `ps -p "${APP_PID}" -o %cpu=,%mem=,rss=,nlwp=`:
+- `/proc/${APP_PID}/stat` 차분(`get_proc_cpu_ticks`): `ps -o %cpu=`는 **프로세스 시작 이후 누적 평균**이라 초반 대기 시간이 섞이면 순간 CPU 스파이크가 낮게 표시됩니다. `System CPU` 측정에 쓰는 `sleep 0.5` 전후로 `/proc/${APP_PID}/stat`의 `utime + stime` 틱 차이를 구해 `NUM_CPUS`를 곱하면 `top`과 동일한 기준(1코어=100%)의 **순간 프로세스 CPU 사용률**을 얻을 수 있습니다.
+  - `sub(/^.*\) /, "")`: 프로세스 이름(`comm`) 안에 공백이나 괄호가 있어도 마지막 `)` 뒤부터 필드를 계산해 `$12`(`utime`)와 `$13`(`stime`) 위치를 안전하게 맞춥니다.
+- `ps -p "${APP_PID}" -o %mem=,rss=,nlwp=`:
   - `-p <PID>`: 특정 PID 프로세스 정보만 조회
-  - `-o <컬럼목록>`: 출력할 열을 직접 지정합니다. 열 이름 뒤에 `=`를 붙이면(`%cpu=`) 제목 줄(헤더)을 숨기고 숫자 값만 깔끔하게 출력합니다.
+  - `-o <컬럼목록>`: 출력할 열을 직접 지정합니다. 열 이름 뒤에 `=`를 붙이면(`%mem=`) 제목 줄(헤더)을 숨기고 숫자 값만 깔끔하게 출력합니다.
   - `rss`: 실제 물리 메모리(RAM) 점유량 (단위: KB이므로 `1024`로 나누면 MB가 됩니다)
   - `nlwp`: 해당 프로세스가 가진 스레드 개수(Number of Light Weight Processes)
 - `df -P /`: 루트 파일 시스템(`/`)의 디스크 사용량을 POSIX 표준 1줄 포맷(`-P`)으로 출력합니다.
@@ -713,32 +746,42 @@ set -a; source ~/agent/.env.oom_after; set +a
 
 ### 실습 5-2: CPU 과점유 (CPU Spike & `Watchdog`)
 
-#### 1) Before 실행 (`CPU_MAX_OCCUPY=30`, 낮은 임계치로 Watchdog 동작 확인)
+`CPU_MAX_OCCUPY`는 Watchdog 차단 임계치가 아니라 **앱이 발생시키는 최대 CPU 점유율 설정값**입니다. `30%` 같은 낮은 값은 정상 시나리오(`[Healthy System Monitoring]`)로 진입하므로, **Before에서 높은 값(`100` 또는 `90`)으로 CPU 스파이크 및 Watchdog `SIGTERM` 장애를 재현**하고 **After에서 낮은 값(`30`)으로 낮춰 안정화 여부를 비교**합니다.
 
-**[터미널 1]**
+#### 1) Before 실행 (`CPU_MAX_OCCUPY=100`, 높은 CPU 점유로 Watchdog 동작 재현)
+
+터미널 1에서 앱을 먼저 띄운 뒤 터미널 2로 넘어가 수동으로 `PID`를 조회해 `top`을 실행하면, **시작 직후 몇 초간의 CPU 측정 기록이 누락**됩니다. 특히 `CPU_MAX_OCCUPY=100`처럼 Watchdog이 빠르게 `SIGTERM`을 보내는 케이스에서는 창을 전환하는 사이 스파이크가 지나가거나 프로세스가 이미 종료될 수 있습니다.
+
+따라서 **터미널 2에서 프로세스 생성을 미리 대기(`until`)해 둔 상태에서 터미널 1을 실행**합니다. (`-ge 2` 조건은 부모 로더와 실제 자식 워커 프로세스 2개가 모두 뜰 때까지 기다리기 위한 것입니다.)
+
+**[터미널 2] 사전 대기 설정 (터미널 1 실행 전에 먼저 입력)**
+
+리포트에 붙여넣을 텍스트 증거로 저장하는 **`top` 배치 모드(`-b`)** 대기 명령입니다:
 
 ```bash
-cd ~/agent
-cat << 'EOF' > .env.cpu_before
-AGENT_HOME=/home/agentuser/agent
-AGENT_PORT=15034
-AGENT_UPLOAD_DIR=${AGENT_HOME}/upload_files
-AGENT_KEY_PATH=${AGENT_HOME}/api_keys
-AGENT_LOG_DIR=${AGENT_HOME}/logs
-MEMORY_LIMIT=512
-CPU_MAX_OCCUPY=30
-MULTI_THREAD_ENABLE=false
-EOF
-
-set -a; source ~/agent/.env.cpu_before; set +a
-./agent-leak-app-x86 2>&1 | tee "$AGENT_LOG_DIR/app_cpu_before.log"
+# 터미널 1 실행 전에 먼저 걸어두기 (부모 로더 + 자식 워커 2개가 뜰 때까지 0.2초 간격 대기)
+until [ "$(pgrep -fc '[a]gent-leak-app-x86')" -ge 2 ]; do sleep 0.2; done
+PID=$(pgrep -f '[a]gent-leak-app-x86' | tail -n 1)
+top -b -n 10 -d 1 -p "$PID" > "$AGENT_LOG_DIR/top_cpu_before.txt"
+cat "$AGENT_LOG_DIR/top_cpu_before.txt"
 ```
 
-**[터미널 2] `top`과 `monitor.sh`로 CPU 스파이크 관측**
+- `until [ ... ]; do sleep 0.2; done`: 조건이 참이 될 때까지 0.2초 간격으로 대기하다가, 조건을 만족하는 즉시 다음 줄(`PID=...`, `top ...`)을 실행합니다.
+- `pgrep -fc '[a]gent-leak-app-x86'`:
+  - `-f`: 전체 명령줄 기준으로 검색하고, `-c`: 일치하는 프로세스 **개수**만 반환합니다.
+  - `[a]gent-leak-app-x86`: 첫 글자에 대괄호(`[a]`)를 씌워 `pgrep` 자기 자신이나 대기 중인 셸 명령줄이 검색 결과에 오탐되는 것을 방지합니다.
+  - `-ge 2`: 부모 로더(약 2MB)가 실제 자식 워커 프로세스까지 띄워 총 2개 이상이 될 때까지 기다린 뒤, `tail -n 1`로 실제 자식 워커의 PID를 잡습니다.
+- `top -b -n 10 -d 1`:
+  - `-b` (`--batch`): 화면 제어 문자 없이 순수 텍스트로 출력해 파일 저장(`>`)이나 파이프(`|`)에 적합합니다.
+  - `-n 10`: 10번만 측정하고 자동 종료합니다.
+  - `-d 1`: 측정 간격(Delay)을 1초로 설정합니다.
+
+파일 저장 대신 **실시간 `top` 화면**으로 보고 싶다면, 역시 터미널 1 실행 전에 아래와 같이 대기시켜 둡니다:
 
 ```bash
-# 실시간 top 화면으로 특정 PID만 집중 감시
-PID=$(pgrep -f agent-leak-app-x86 | tail -n 1)
+# 실시간 top 화면으로 특정 PID만 집중 감시 (터미널 1 실행 전에 먼저 입력)
+until [ "$(pgrep -fc '[a]gent-leak-app-x86')" -ge 2 ]; do sleep 0.2; done
+PID=$(pgrep -f '[a]gent-leak-app-x86' | tail -n 1)
 top -p "$PID"
 ```
 
@@ -749,16 +792,27 @@ top -p "$PID"
 - `1` (숫자): 전체 CPU 합계 대신 코어(`Cpu0`, `Cpu1`, ...)별 점유율 펼쳐보기
 - `q`: `top` 종료
 
-리포트에 붙여넣을 텍스트 증거로 저장하고 싶다면 **`top` 배치 모드(`-b`)**를 씁니다:
+> **팁: `monitor.sh`도 미리 켜두기**
+> `monitor.sh`는 앱이 아직 없거나 포트가 열리지 않았을 때 `[FAIL]`만 출력하고 `monitor.log`에는 기록하지 않습니다. 수정된 `monitor.sh`는 0.5초 `/proc/${APP_PID}/stat` 차분으로 **순간 CPU 스파이크까지 정확히 잡으므로**, 터미널 1 시작 전에 `while true; do ~/agent/monitor.sh; sleep 1; done`을 별도 탭에 먼저 켜두면 앱이 기동되는 즉시(0초 시점부터) `monitor.log`에 실시간 CPU/RSS 기록이 시작됩니다. (확인 완료 후 `Ctrl+C`로 종료)
+
+**[터미널 1] 환경변수 설정 및 앱 실행**
 
 ```bash
-top -b -n 5 -d 2 -p "$PID" > "$AGENT_LOG_DIR/top_cpu_before.txt"
-cat "$AGENT_LOG_DIR/top_cpu_before.txt"
-```
+cd ~/agent
+cat << 'EOF' > .env.cpu_before
+AGENT_HOME=/home/agentuser/agent
+AGENT_PORT=15034
+AGENT_UPLOAD_DIR=${AGENT_HOME}/upload_files
+AGENT_KEY_PATH=${AGENT_HOME}/api_keys
+AGENT_LOG_DIR=${AGENT_HOME}/logs
+MEMORY_LIMIT=512
+CPU_MAX_OCCUPY=100
+MULTI_THREAD_ENABLE=false
+EOF
 
-- `-b` (`--batch`): 화면 제어 문자 없이 순수 텍스트로 출력해 파일 저장(`>`)이나 파이프(`|`)에 적합합니다.
-- `-n 5`: 5번만 측정하고 자동 종료합니다.
-- `-d 2`: 측정 간격(Delay)을 2초로 설정합니다.
+set -a; source ~/agent/.env.cpu_before; set +a
+./agent-leak-app-x86 2>&1 | tee "$AGENT_LOG_DIR/app_cpu_before.log"
+```
 
 **[종료 후 증거 추출]**
 
@@ -766,21 +820,32 @@ cat "$AGENT_LOG_DIR/top_cpu_before.txt"
 grep -nE "WATCHDOG|SIGTERM|CPU|ABORT" "$AGENT_LOG_DIR/app_cpu_before.log"
 ```
 
-#### 2) After 실행 (`CPU_MAX_OCCUPY=95` 또는 `100`, 임계치 상향 비교)
+#### 2) After 실행 (`CPU_MAX_OCCUPY=30`, CPU 점유율 하향으로 안정화 검증)
+
+**[터미널 2] 이전 `monitor.log` 백업 및 사전 대기 설정 (터미널 1 실행 전에 먼저 입력)**
 
 ```bash
-# [터미널 2] 이전 monitor.log 백업
+# 이전 monitor.log 백업
 mv "$AGENT_LOG_DIR/monitor.log" "$AGENT_LOG_DIR/monitor_cpu_before.log" 2>/dev/null || true
 
-# [터미널 1] CPU_MAX_OCCUPY 상향
+# 자식 워커 기동 즉시 top 배치 수집 시작
+until [ "$(pgrep -fc '[a]gent-leak-app-x86')" -ge 2 ]; do sleep 0.2; done
+PID=$(pgrep -f '[a]gent-leak-app-x86' | tail -n 1)
+top -b -n 10 -d 1 -p "$PID" > "$AGENT_LOG_DIR/top_cpu_after.txt"
+cat "$AGENT_LOG_DIR/top_cpu_after.txt"
+```
+
+**[터미널 1] `CPU_MAX_OCCUPY` 하향 후 실행**
+
+```bash
 cp ~/agent/.env.cpu_before ~/agent/.env.cpu_after
-sed -i 's/CPU_MAX_OCCUPY=30/CPU_MAX_OCCUPY=100/' ~/agent/.env.cpu_after
+sed -i 's/CPU_MAX_OCCUPY=100/CPU_MAX_OCCUPY=30/' ~/agent/.env.cpu_after
 
 set -a; source ~/agent/.env.cpu_after; set +a
 ./agent-leak-app-x86 2>&1 | tee "$AGENT_LOG_DIR/app_cpu_after.log"
 ```
 
-- 터미널 2에서 `while ~/agent/monitor.sh; do sleep 2; done` 및 `top -b -n 5 -d 2 -p "$PID"`로 Before(30%)와 After(100%)의 종료 여부, Watchdog `SIGTERM` 발생 시점, 생존 시간 차이를 비교합니다.
+- 사전 대기 방식으로 수집된 `top_cpu_before.txt` / `top_cpu_after.txt`(및 `while true; do ~/agent/monitor.sh; sleep 1; done`으로 기록한 `monitor_cpu_before.log` / `monitor.log`)와 `app_cpu_before.log` / `app_cpu_after.log`를 통해 **Before(100% → CPU Spike 및 Watchdog `SIGTERM` 종료)** vs **After(30% → `[ OK ]` Healthy System Monitoring, Watchdog 미발동 및 안정 유지)**를 비교합니다.
 
 ---
 

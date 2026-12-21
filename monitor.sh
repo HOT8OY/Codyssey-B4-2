@@ -16,7 +16,9 @@ echo ""
 echo "[HEALTH CHECK]"
 
 # 1. Health Check - 프로세스 실행 확인 (실패 시 exit 1)
-APP_PID=$(pgrep -f "${APP_NAME}" | head -n 1)
+# 주의: agent-leak-app-x86은 부모 로더(약 2MB)가 실제 자식 워커 프로세스를 띄우는 구조이므로
+# head -n 1(부모) 대신 tail -n 1(실제 자식 워커)을 선택해야 RSS/CPU/스레드 변화가 정확히 측정됩니다.
+APP_PID=$(pgrep -f "${APP_NAME}" | tail -n 1)
 if [ -z "${APP_PID}" ]; then
     echo "Checking process '${APP_NAME}'... [FAIL] (Process not running)"
     exit 1
@@ -48,10 +50,35 @@ if [ "${FW_STATUS}" != "active" ]; then
     echo "[WARNING] Firewall (UFW/firewalld) is ${FW_STATUS}!"
 fi
 
-# 4. 시스템 전체 자원 수집 (CPU, MEM, DISK)
+# 프로세스 CPU 누적 틱(utime + stime) 조회 헬퍼
+# comm 필드에 공백이나 괄호가 포함될 수 있으므로 마지막 ')' 이후부터 필드 계산 ($12=utime, $13=stime)
+get_proc_cpu_ticks() {
+    local pid="$1"
+    if [ ! -r "/proc/${pid}/stat" ]; then
+        return 1
+    fi
+    awk '{ sub(/^.*\) /, ""); print $12 + $13 }' "/proc/${pid}/stat" 2>/dev/null
+}
+
+# 4. 시스템 전체 및 대상 프로세스 순간 CPU 자원 수집 (0.5초 차분, top과 동일한 1코어=100% 기준)
+NUM_CPUS=$(grep -c '^cpu[0-9]' /proc/stat 2>/dev/null || echo 1)
+[ "${NUM_CPUS}" -lt 1 ] 2>/dev/null && NUM_CPUS=1
+
+PROC_TICKS1=$(get_proc_cpu_ticks "${APP_PID}")
+if [ -z "${PROC_TICKS1}" ]; then
+    echo "[FAIL] Target process ${APP_PID} exited during measurement."
+    exit 1
+fi
+
 read -r _ u1 n1 s1 i1 w1 irq1 sirq1 st1 _ < /proc/stat
 sleep 0.5
 read -r _ u2 n2 s2 i2 w2 irq2 sirq2 st2 _ < /proc/stat
+
+PROC_TICKS2=$(get_proc_cpu_ticks "${APP_PID}")
+if [ -z "${PROC_TICKS2}" ]; then
+    echo "[FAIL] Target process ${APP_PID} exited during measurement."
+    exit 1
+fi
 
 TOTAL1=$((u1 + n1 + s1 + i1 + w1 + irq1 + sirq1 + st1))
 TOTAL2=$((u2 + n2 + s2 + i2 + w2 + irq2 + sirq2 + st2))
@@ -60,6 +87,7 @@ IDLE2=$((i2 + w2))
 
 DIFF_TOTAL=$((TOTAL2 - TOTAL1))
 DIFF_IDLE=$((IDLE2 - IDLE1))
+DIFF_PROC=$((PROC_TICKS2 - PROC_TICKS1))
 
 if [ "${DIFF_TOTAL}" -gt 0 ]; then
     SYS_CPU=$(awk -v dt="${DIFF_TOTAL}" -v di="${DIFF_IDLE}" 'BEGIN { printf "%.1f", ((dt - di) / dt) * 100 }')
@@ -67,20 +95,25 @@ else
     SYS_CPU="0.0"
 fi
 
+if [ "${DIFF_TOTAL}" -gt 0 ] && [ "${DIFF_PROC}" -ge 0 ]; then
+    PROC_CPU=$(awk -v dp="${DIFF_PROC}" -v dt="${DIFF_TOTAL}" -v nc="${NUM_CPUS}" 'BEGIN { printf "%.1f", (dp * nc / dt) * 100 }')
+else
+    PROC_CPU="0.0"
+fi
+
 SYS_MEM=$(free | awk '/^Mem:/ { printf "%.1f", ($3 / $2) * 100 }')
 DISK_USED=$(df -P / | awk 'NR==2 { gsub(/%/, "", $5); print $5 }')
 
-# 5. 대상 프로세스(agent-leak-app) 전용 CPU, MEM, 물리메모리(RSS MB), 스레드 수(NLWP) 수집
-PROC_STATS=$(ps -p "${APP_PID}" -o %cpu=,%mem=,rss=,nlwp= 2>/dev/null)
+# 5. 대상 프로세스(agent-leak-app) 전용 MEM, 물리메모리(RSS MB), 스레드 수(NLWP) 수집
+PROC_STATS=$(ps -p "${APP_PID}" -o %mem=,rss=,nlwp= 2>/dev/null)
 if [ -z "${PROC_STATS}" ]; then
     echo "[FAIL] Target process ${APP_PID} exited during measurement."
     exit 1
 fi
 
-PROC_CPU=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $1 }')
-PROC_MEM=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $2 }')
-PROC_RSS_MB=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $3 / 1024 }')
-PROC_THREADS=$(echo "${PROC_STATS}" | awk '{ print $4 }')
+PROC_MEM=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $1 }')
+PROC_RSS_MB=$(echo "${PROC_STATS}" | awk '{ printf "%.1f", $2 / 1024 }')
+PROC_THREADS=$(echo "${PROC_STATS}" | awk '{ print $3 }')
 
 echo ""
 echo "[RESOURCE MONITORING]"
