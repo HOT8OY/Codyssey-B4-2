@@ -686,7 +686,7 @@ AGENT_UPLOAD_DIR=${AGENT_HOME}/upload_files
 AGENT_KEY_PATH=${AGENT_HOME}/api_keys
 AGENT_LOG_DIR=${AGENT_HOME}/logs
 MEMORY_LIMIT=128
-CPU_MAX_OCCUPY=100
+CPU_MAX_OCCUPY=30
 MULTI_THREAD_ENABLE=false
 EOF
 
@@ -706,7 +706,7 @@ while ~/agent/monitor.sh; do sleep 3; done
 또는 `ps`로 PID, 실제 물리 메모리(`rss` KB), 경과 시간(`etime`)만 간단히 볼 수도 있습니다:
 
 ```bash
-PID=$(pgrep -f agent-leak-app-x86 | tail -n 1)
+PID=$(pgrep -f '[a]gent-leak-app-x86' | tail -n 1)
 ps -p "$PID" -o pid,ppid,%cpu,%mem,rss,vsz,etime,stat,comm
 ```
 
@@ -853,6 +853,8 @@ set -a; source ~/agent/.env.cpu_after; set +a
 
 Deadlock은 앞선 OOM/CPU와 달리 **프로세스가 죽지 않고 살아서 멈추는(Hang)** 현상입니다.
 
+> **주의**: `CPU_MAX_OCCUPY`는 반드시 안전 범위(`50` 이하, 예: `30`)로 유지해야 합니다. `CPU_MAX_OCCUPY=100`으로 두면 `agent-leak-app-x86`이 경고문만 출력한 뒤 Deadlock 대신 **CPU 과점유(`[CpuWorker]`) 시나리오를 먼저 실행**하며, After(`MULTI_THREAD_ENABLE=false`)에서도 정상 모니터링(`[Healthy System Monitoring]`) 대신 CPU 과점유로 진입합니다.
+
 #### 1) Before 실행 (`MULTI_THREAD_ENABLE=true`, 데드락 재현)
 
 **[터미널 1]**
@@ -866,7 +868,7 @@ AGENT_UPLOAD_DIR=${AGENT_HOME}/upload_files
 AGENT_KEY_PATH=${AGENT_HOME}/api_keys
 AGENT_LOG_DIR=${AGENT_HOME}/logs
 MEMORY_LIMIT=512
-CPU_MAX_OCCUPY=100
+CPU_MAX_OCCUPY=30
 MULTI_THREAD_ENABLE=true
 EOF
 
@@ -883,7 +885,7 @@ set -a; source ~/agent/.env.deadlock_before; set +a
 ps -ef | grep agent-leak-app | grep -v grep
 
 # 2) 프로세스 내부의 개별 스레드(LWP) 상태와 대기 커널 함수(wchan) 확인
-PID=$(pgrep -f agent-leak-app-x86 | tail -n 1)
+PID=$(pgrep -f '[a]gent-leak-app-x86' | tail -n 1)
 ps -L -p "$PID" -o pid,lwp,nlwp,%cpu,%mem,stat,wchan:24,comm
 
 # 3) 스레드별 CPU/메모리 변화가 0%로 정체되어 있는지 실시간 확인 (q로 종료)
@@ -901,10 +903,12 @@ grep -nE "WAITING|BLOCKED|Lock|Deadlock" "$AGENT_LOG_DIR/app_deadlock_before.log
 - `ps -ef | grep agent-leak-app | grep -v grep`:
   - `-e`: 시스템의 모든 프로세스 출력, `-f`: 전체 형식(`UID`, `PID`, `PPID`, `CMD` 등) 출력
   - `grep -v grep`: `grep` 명령어 자체가 검색 결과에 잡히는 것을 제외(`-v`, invert match) → **PID가 살아있음을 증명**
+- `pgrep -f '[a]gent-leak-app-x86' | tail -n 1`:
+  - `[a]` 정규식 기법으로 `pgrep` 자기 자신이나 `bash -c` 같은 셸 래퍼 명령줄이 오탐되는 것을 방지하고, `tail -n 1`로 부모 로더가 아닌 실제 자식 워커 PID를 선택합니다.
 - `ps -L -p "$PID" -o pid,lwp,nlwp,%cpu,%mem,stat,wchan:24,comm`:
   - `-L`: 프로세스 안의 모든 **스레드(LWP, Light Weight Process)**를 줄 단위로 펼쳐서 보여줍니다.
-  - `stat`: `Sl` 상태(S = Interruptible Sleep, l = 멀티스레드)로 멈춰 있는지 확인합니다.
-  - `wchan:24`: 스레드가 커널 안의 어떤 대기 지점(예: `futex_wait_queue`, 락 대기)에서 잠들어 있는지 최대 24글자로 보여줍니다.
+  - `stat`: `SNl` 상태(`S` = Interruptible Sleep, `N` = `nice=10` 낮은 우선순위, `l` = 멀티스레드)로 멈춰 있는지 확인합니다.
+  - `wchan:24`: 스레드가 커널 안의 어떤 대기 지점(실제 테스트에서는 `futex_wait`, 락 대기)에서 잠들어 있는지 최대 24글자로 보여줍니다.
 - `top -H -p "$PID"`:
   - `-H` (`--threads`): 프로세스 1줄 대신 **내부 스레드 각각**의 CPU 사용률(`0.0%`) 변화를 실시간으로 보여줍니다.
 - `pstree -p "$PID"`:
@@ -913,7 +917,7 @@ grep -nE "WAITING|BLOCKED|Lock|Deadlock" "$AGENT_LOG_DIR/app_deadlock_before.log
 
 **[교착상태 프로세스 강제 종료]**
 
-데드락에 걸린 프로세스는 일반 종료 신호(`SIGTERM`)에 반응하지 않을 수 있습니다.
+데드락에 걸린 프로세스는 일반 종료 신호(`SIGTERM`)에 반응하지 않을 수 있으므로 단계적으로 종료합니다. (참고: 이번 실습 바이너리는 `kill "$PID"`(`SIGTERM`)만으로도 정상 종료되며, 안 죽을 때를 대비한 절차가 `kill -9`입니다.)
 
 ```bash
 # 1단계: 정상 종료 요청 (SIGTERM = 15) 전송 후 살아있는지 확인
@@ -942,7 +946,7 @@ set -a; source ~/agent/.env.deadlock_after; set +a
 ./agent-leak-app-x86 2>&1 | tee "$AGENT_LOG_DIR/app_deadlock_after.log"
 ```
 
-- 터미널 2에서 `ps -L -p "$(pgrep -f agent-leak-app-x86 | tail -n 1)"`로 스레드 수 변화와 로그가 멈추지 않고 계속 진행되는지 확인해 Before(`true` → Hang) vs After(`false` → 정상 진행)를 비교 기록합니다. (확인 후 `Ctrl+C`로 종료)
+- 터미널 2에서 `ps -L -p "$(pgrep -f '[a]gent-leak-app-x86' | tail -n 1)"`로 스레드 수 변화와 로그가 멈추지 않고 계속 진행되는지 확인해 Before(`true` → Hang) vs After(`false` → 정상 진행)를 비교 기록합니다. (확인 후 `Ctrl+C`로 종료)
 
 ---
 
@@ -987,7 +991,7 @@ grep -E "Thread|Worker|Calculating|Started|Resumed" "$AGENT_LOG_DIR/app_deadlock
 | | `grep -nE "A\|B" <파일>` | `-n`: 줄 번호 표시, `-E`: OR 조건 등 확장 정규식, `-v`: 제외 |
 | | `tail -n 30 <파일>` / `tail -f <파일>` | `-n`: 끝 30줄 출력, `-f`: 실시간 로그 추적 |
 | | `sed -i 's/이전/이후/' <파일>` | `-i`: 파일 내용 바로 치환 |
-| **관제 · 진단 · 종료** | `pgrep -f <이름> \| tail -n 1` | `-f`: 전체 명령줄로 검색, `tail -n 1`: 부모 로더 제외 실제 자식 워커 PID 선택 |
+| **관제 · 진단 · 종료** | `pgrep -f '[a]gent-leak-app-x86' \| tail -n 1` | `-f`: 전체 명령줄 검색, `[a]`: 자기 자신/셸 오탐 방지, `tail -n 1`: 실제 자식 워커 PID 선택 |
 | | `ps -ef` | 전체 프로세스 목록 (`PID`, `PPID`, `CMD`) |
 | | `ps -L -p <PID> -o pid,lwp,%cpu,%mem,rss,stat,wchan:24,comm` | `-L`: 스레드 단위 조회, `-o`: 출력 컬럼 지정 (`rss`는 KB) |
 | | `top -p <PID>` / `top -H -p <PID>` / `top -b -n 5 -d 2` | `-H`: 스레드 보기, `-b`: 텍스트 배치 출력, `-n`: 횟수, `-d`: 간격(초) |
