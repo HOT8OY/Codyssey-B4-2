@@ -1,0 +1,47 @@
+=== 1) ps -ef ===
+agentus+    6719    6701  0 07:50 ?        00:00:00 ./agent-leak-app-x86
+agentus+    6725    6719  0 07:50 ?        00:00:00 ./agent-leak-app-x86
+
+=== 2) ps -L ===
+    PID     LWP NLWP %CPU %MEM STAT WCHAN                    COMMAND
+   6725    6725    3  0.6  0.1 SNl  futex_wait               agent-leak-app-
+   6725    6744    3  0.0  0.1 SNl  futex_wait               agent-leak-app-
+   6725    6745    3  0.0  0.1 SNl  futex_wait               agent-leak-app-
+
+=== 3) top -b -H -n 3 -d 1 ===
+top - 07:50:45 up  1:39,  0 users,  load average: 0.06, 0.02, 0.00
+Threads:   3 total,   0 running,   3 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  0.0 us,  0.0 sy,  0.0 ni,100.0 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+MiB Mem :  16064.1 total,  15550.0 free,    255.4 used,    258.7 buff/cache
+MiB Swap:  17088.1 total,  17088.1 free,      0.0 used.  15546.7 avail Mem 
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+   6725 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.06 agent-l+
+   6744 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.00 agent-l+
+   6745 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.00 agent-l+
+
+top - 07:50:46 up  1:39,  0 users,  load average: 0.06, 0.02, 0.00
+Threads:   3 total,   0 running,   3 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  0.0 us,  0.2 sy,  0.0 ni, 99.8 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+MiB Mem :  16064.1 total,  15550.0 free,    255.4 used,    258.7 buff/cache
+MiB Swap:  17088.1 total,  17088.1 free,      0.0 used.  15546.7 avail Mem 
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+   6725 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.06 agent-l+
+   6744 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.00 agent-l+
+   6745 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.00 agent-l+
+
+top - 07:50:47 up  1:39,  0 users,  load average: 0.06, 0.02, 0.00
+Threads:   3 total,   0 running,   3 sleeping,   0 stopped,   0 zombie
+%Cpu(s):  0.0 us,  0.0 sy,  0.0 ni,100.0 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+MiB Mem :  16064.1 total,  15550.0 free,    255.4 used,    258.7 buff/cache
+MiB Swap:  17088.1 total,  17088.1 free,      0.0 used.  15546.7 avail Mem 
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+   6725 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.06 agent-l+
+   6744 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.00 agent-l+
+   6745 agentus+  30  10  170172  18068   9448 S   0.0   0.1   0:00.00 agent-l+
+
+=== 4) pstree -p ===
+agent-leak-app-(6725)-+-{agent-leak-app-}(6744)
+                      `-{agent-leak-app-}(6745)

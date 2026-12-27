@@ -1,0 +1,9 @@
+=== 1) ps -L ===
+    PID     LWP NLWP %CPU %MEM STAT WCHAN                    COMMAND
+   6766    6766    3  1.2  0.2 SNl  futex_wait               agent-leak-app-
+   6766    6771    3  1.5  0.2 SNl  do_select                agent-leak-app-
+   6766    6772    3  0.0  0.2 SNl  do_select                agent-leak-app-
+
+=== 2) pstree -p ===
+agent-leak-app-(6766)-+-{agent-leak-app-}(6771)
+                      `-{agent-leak-app-}(6772)
